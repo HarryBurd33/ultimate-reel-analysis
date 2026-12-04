@@ -1,0 +1,4 @@
+interface:
+  display_name: "Ultimate Reel Analysis"
+  short_description: "Inspect reel footage, editing, transcripts, and claims"
+  default_prompt: "Use $ultimate-reel-analysis to walk me through this reel and check the claim against primary sources."
