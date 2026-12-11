@@ -65,7 +65,7 @@ def segment(text, start, end, warnings):
 
 
 def parse_subtitles(raw, source, warnings):
-    blocks = re.split(r"\n[ \t]*\n", raw.strip())
+    blocks = re.split(r"\n(?:[ \t]*\n)+", raw.strip())
     if source == "vtt":
         header, *blocks = blocks
         if not re.fullmatch(r"WEBVTT(?:[ \t].*)?", header.split("\n", 1)[0]):
@@ -75,9 +75,15 @@ def parse_subtitles(raw, source, warnings):
 
     segments = []
     for block in blocks:
-        lines = block.strip().splitlines()
-        if not lines or (source == "vtt" and lines[0].split()[0] in {"NOTE", "STYLE", "REGION"}):
+        if not block:
             continue
+        lines = block.split("\n")
+        if source == "vtt":
+            # STYLE and REGION stand alone. NOTE may include an inline comment.
+            first = lines[0].rstrip(" \t")
+            is_note = first == "NOTE" or first.startswith(("NOTE ", "NOTE\t"))
+            if is_note or first in {"STYLE", "REGION"}:
+                continue
 
         # A cue may have one ID line before its timing line.
         timing_index = 0 if "-->" in lines[0] else 1

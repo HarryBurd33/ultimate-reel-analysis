@@ -13,7 +13,7 @@ The example is synthetic. At about **0:00**, the export destination is the devic
 Prefer Git? Clone the tagged version into your personal skills directory:
 
 ```sh
-git clone --branch v1.0.0 --depth 1 https://github.com/HarryBurd33/ultimate-reel-analysis.git ~/.agents/skills/ultimate-reel-analysis
+git clone --branch v1.0.1 --depth 1 https://github.com/HarryBurd33/ultimate-reel-analysis.git ~/.agents/skills/ultimate-reel-analysis
 ```
 
 The repository root is the skill. It also works when copied to a project's `.agents/skills/ultimate-reel-analysis/` folder.
