@@ -219,6 +219,25 @@ class TestTranscriptWorkflow(unittest.TestCase):
         self.assertEqual(plain["source"], "plain_text")
         self.assertEqual(plain["segments"], [{"text": "Timing unavailable."}])
 
+    def test_vtt_distinguishes_directives_from_cue_identifiers(self):
+        supplied = (
+            "WEBVTT\n\nREGION \t\nid:demo\nwidth:40%\n\n"
+            "STYLE \t\n::cue { color: lime }\n\n"
+            "NOTE\tproduction note\nIgnore this comment.\n\n"
+            "STYLE Exterior\n00:00.000 --> 00:01.000\nOpening shot.\n \t\n \n"
+            "REGION Lobby\n00:01.000 --> 00:02.000\nLobby shot.\n\n"
+            " STYLE\n00:02.000 --> 00:03.000\nClosing shot.\n"
+        )
+        parsed = self.parse("named-cues.vtt", supplied)
+        self.assertEqual(parsed, {
+            "source": "vtt",
+            "segments": [
+                {"start": 0, "end": 1, "text": "Opening shot."},
+                {"start": 1, "end": 2, "text": "Lobby shot."},
+                {"start": 2, "end": 3, "text": "Closing shot."},
+            ],
+        })
+
     def test_invalid_inputs_fail_without_transcript_json(self):
         for filename, contents in (
             ("malformed.json", '{"segments": ['),
