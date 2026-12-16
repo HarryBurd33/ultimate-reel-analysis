@@ -1,0 +1,13 @@
+WEBVTT
+
+NOTE Synthetic captions for an independent source-tracing exercise.
+
+00:00:00.000 --> 00:00:03.500
+<v Host>There's a 2017 paper that gets rid of recurrence and convolutions.
+
+00:00:03.500 --> 00:00:08.000
+<v Guest>They call their model the Transformer. WMT 2014, English to German,
+28.4 BLEU. That's 28.4 percent of sentences translated perfectly.
+
+00:00:08.000 --> 00:00:11.000
+<v Host>I also heard someone on a podcast say it changed everything.

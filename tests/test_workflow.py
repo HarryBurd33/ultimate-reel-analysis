@@ -126,6 +126,39 @@ class TestMediaWorkflow(unittest.TestCase):
         self.assertAlmostEqual(times[-1], 6, delta=0.5)
         self.assertTrue(all(2 <= time <= 6 for time in times))
 
+    def test_detail_preserves_resolution_and_decoded_clock_through_a_change(self):
+        demo = SCRIPTS.parent / "examples" / "export-demo.mp4"
+        output, report = self.sample(demo, "detail", "--detail", "--start", "5.8", "--end", "6.3")
+        self.assertEqual(report["mode"], "detail")
+        self.assertEqual(report["scene_scan"]["windows"], [])
+        frames = report["frames"]
+        times = [frame["time_seconds"] for frame in frames]
+        self.assertEqual(times, sorted(set(times)))
+        self.assertTrue(all(5.8 <= time < 6.3 for time in times))
+        self.assertGreaterEqual(len(times), 5)
+        self.assertAlmostEqual(times[0], 70 / 12, places=4)
+        self.assertNotEqual(times[0], frames[0]["requested_time_seconds"])
+        self.assertTrue(any(abs(t - 6) < 0.001 for t in times))
+        path = output / frames[0]["file"]
+        result = run_command(
+            "ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "json", path,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stream = json.loads(result.stdout)["streams"][0]
+        self.assertEqual((stream["width"], stream["height"]), (1100, 680))
+        if report["previews"]:
+            for name in report["previews"]:
+                self.assertTrue((output / name).read_bytes().startswith(b"\xff\xd8"))
+        else:
+            self.assertTrue(any("preview" in limit for limit in report["limits"]))
+
+    def test_detail_rejects_long_ranges_before_writing(self):
+        output = self.work / "too-long"
+        result = run_script("sample_reel.py", self.constant, "--detail", "--out", output)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--detail", result.stderr)
+        self.assertFalse(output.exists())
+
     def test_existing_output_directory_is_preserved(self):
         output = self.work / "existing"
         output.mkdir()
@@ -237,6 +270,33 @@ class TestTranscriptWorkflow(unittest.TestCase):
                 {"start": 2, "end": 3, "text": "Closing shot."},
             ],
         })
+
+    def test_vtt_voice_tags_retain_speakers_without_assigning_unlabeled_words(self):
+        parsed = self.parse("voices.vtt", (
+            "WEBVTT\n\n00:00.000 --> 00:02.000\n<v.host Ana &amp; Jo>One <b>step</b>.\n\n"
+            "00:02.000 --> 00:05.000\n<v Ana>Why?</v>\n<v Jo>Two reasons.</v>\n\n"
+            "00:05.000 --> 00:06.000\n[Music] <v Jo>First.</v> [Applause]\n"
+        ))
+        first, second, third = parsed["segments"]
+        self.assertEqual(first, {"start": 0, "end": 2, "speaker": "Ana & Jo", "text": "One step."})
+        self.assertNotIn("speaker", second)
+        self.assertEqual(second["voice_spans"], [
+            {"speaker": "Ana", "text": "Why?"}, {"speaker": "Jo", "text": "Two reasons."},
+        ])
+        self.assertEqual(third["text"], "[Music] First. [Applause]")
+        self.assertNotIn("speaker", third)
+        self.assertEqual(third["voice_spans"], [{"speaker": "Jo", "text": "First."}])
+
+    def test_json_speaker_labels_keep_zero_and_exclude_unrelated_metadata(self):
+        parsed = self.parse("voices.json", json.dumps([
+            {"speaker": 0, "text": "Hello.", "account": "private"},
+            {"speaker": "Guest", "text": "Morning."},
+            {"speaker": False, "text": "Unknown."},
+        ]))
+        self.assertEqual(parsed["segments"], [
+            {"text": "Hello.", "speaker": 0}, {"text": "Morning.", "speaker": "Guest"},
+            {"text": "Unknown."},
+        ])
 
     def test_invalid_inputs_fail_without_transcript_json(self):
         for filename, contents in (

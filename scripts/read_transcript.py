@@ -6,6 +6,7 @@
 # ff7bc6b874927754e3dd4557a5e99cedfcfc69cb and the provider API reference.
 # https://github.com/TranscriptFetch/instagram-transcript-skill/blob/ff7bc6b874927754e3dd4557a5e99cedfcfc69cb/skills/instagram-transcript/SKILL.md
 # https://transcriptfetch.com/docs/instagram/transcript
+# 2026-12-16: Preserve WebVTT voice annotations and JSON speaker labels.
 """Normalize an existing local transcript to JSON, retaining its relative clock."""
 
 import argparse
@@ -27,6 +28,33 @@ CUE_TAG = re.compile(
     r"|<[0-9]{2,}:[0-9]{2}(?::[0-9]{2})?\.[0-9]{3}>",
     re.IGNORECASE,
 )
+VOICE_TAG = re.compile(r"<v(?:\.[^\s.>]+)*[ \t]+([^>\n]+)>|</v>", re.IGNORECASE)
+
+
+def cue_text(payload):
+    return html.unescape(CUE_TAG.sub("", payload)).strip()
+
+
+def add_voice_labels(item, payload):
+    """Keep named spans distinct when a WebVTT cue contains several voices."""
+    speaker = None
+    spans = []
+    offset = 0
+    for tag in VOICE_TAG.finditer(payload):
+        if speaker:
+            text = cue_text(payload[offset:tag.start()])
+            if text:
+                spans.append({"speaker": speaker, "text": text})
+        speaker = html.unescape(tag[1]).strip() if tag[1] else None
+        offset = tag.end()
+    if speaker:
+        text = cue_text(payload[offset:])
+        if text:
+            spans.append({"speaker": speaker, "text": text})
+    if len(spans) == 1 and spans[0]["text"] == item["text"]:
+        item["speaker"] = spans[0]["speaker"]
+    elif spans:
+        item["voice_spans"] = spans
 
 
 def numeric_time(value):
@@ -90,7 +118,8 @@ def parse_subtitles(raw, source, warnings):
         if len(lines) <= timing_index or "-->" not in lines[timing_index]:
             warnings.add("A subtitle block without a recognizable timing line was skipped.")
             continue
-        text = html.unescape(CUE_TAG.sub("", "\n".join(lines[timing_index + 1:]))).strip()
+        payload = "\n".join(lines[timing_index + 1:])
+        text = cue_text(payload)
         if not text:
             warnings.add("An empty subtitle cue was skipped.")
             continue
@@ -103,7 +132,10 @@ def parse_subtitles(raw, source, warnings):
         except (ValueError, OverflowError):
             warnings.add("Invalid subtitle timing was omitted.")
             start = end = None
-        segments.append(segment(text, start, end, warnings))
+        item = segment(text, start, end, warnings)
+        if source == "vtt":
+            add_voice_labels(item, payload)
+        segments.append(item)
     return segments
 
 
@@ -156,7 +188,13 @@ def parse_json(raw, warnings):
                     end = total
                 else:
                     warnings.add("A segment duration was omitted because the end was out of range.")
-        segments.append(segment(item["text"].strip(), start, end, warnings))
+        cue = segment(item["text"].strip(), start, end, warnings)
+        speaker = item.get("speaker")
+        if isinstance(speaker, str) and speaker.strip():
+            cue["speaker"] = speaker.strip()
+        elif type(speaker) is int:
+            cue["speaker"] = speaker
+        segments.append(cue)
 
     if not segments and isinstance(fallback_text, str) and fallback_text.strip():
         segments.append({"text": fallback_text.strip()})

@@ -3,6 +3,7 @@
 # Adapted 2026-12-04 from video-eyes.py (MIT) and video-info.sh (GPLv3).
 # Sources and copyright notices are in ATTRIBUTION.md.
 # Changes: local-only inputs, bounded visual sampling, and frame PTS reporting.
+# 2026-12-16: Add timestamped preview sheets and a detail pass for fleeting text.
 """Sample local video frames with FFmpeg. Requires Python 3.9+."""
 
 import argparse
@@ -18,6 +19,10 @@ from pathlib import Path
 
 MAX_FRAMES = 48
 MAX_EDGE = 960
+DETAIL_EDGE = 2160
+DETAIL_FPS = 10
+DETAIL_SECONDS = 4
+SHEET_SIZE = 6
 OPENING_SECONDS = 3.0
 OPENING_STEP = 0.5
 SCENE_THRESHOLD = 0.30
@@ -30,10 +35,6 @@ CONTAINERS = {
     ".avi": "avi",
 }
 TIMESTAMP = re.compile(r"\bpts_time:([+-]?[\d.]+(?:[eE][+-]?\d+)?)\b")
-SCALE = (
-    f"scale=w='min({MAX_EDGE},iw)':h='min({MAX_EDGE},ih)':"
-    "force_original_aspect_ratio=decrease:force_divisible_by=2"
-)
 
 
 class SamplingError(Exception):
@@ -225,10 +226,27 @@ def frame_requests(start, end, fps, cuts):
     return sorted(picks.items())
 
 
-def extract_frame(ffmpeg, input_options, stream_index, target, end):
+def detail_requests(start, end, fps):
+    # Sample the requested short window without depending on a scene change.
+    picks = {}
+    for i in range(DETAIL_SECONDS * DETAIL_FPS):
+        point = start + i / DETAIL_FPS
+        if point >= end:
+            break
+        picks[point] = "detail"
+    latest = max(start, end - 1.3 / fps)
+    picks.setdefault(latest, "range end")
+    return sorted(picks.items())
+
+
+def extract_frame(ffmpeg, input_options, stream_index, target, end, edge):
     command = seek_command(ffmpeg, input_options, stream_index, target)
+    scale = (
+        f"scale=w='min({edge},iw)':h='min({edge},ih)':"
+        "force_original_aspect_ratio=decrease:force_divisible_by=2"
+    )
     command += [
-        "-frames:v", "1", "-vf", f"{SCALE},showinfo",
+        "-frames:v", "1", "-vf", f"{scale},showinfo",
         "-c:v", "mjpeg", "-q:v", "3", "-threads", "1", "-f", "image2pipe", "pipe:1",
     ]
     try:
@@ -247,16 +265,16 @@ def extract_frame(ffmpeg, input_options, stream_index, target, end):
     return pts, result.stdout, None
 
 
-def sample(ffmpeg, input_options, stream_index, start, end, fps, cuts, output):
+def sample(ffmpeg, input_options, stream_index, start, end, requests, edge, output):
     frames = []
     failures = []
     seen = set()
-    for target, reason in frame_requests(start, end, fps, cuts):
+    for target, reason in requests:
         attempts = [target]
         if reason == "range end":
             attempts += [end - offset for offset in (0.3, 0.6, 1.0, 2.0, 4.0) if start <= end - offset < target]
         for seek in attempts:
-            pts, jpeg, failure = extract_frame(ffmpeg, input_options, stream_index, seek, end)
+            pts, jpeg, failure = extract_frame(ffmpeg, input_options, stream_index, seek, end, edge)
             if failure is None:
                 break
             failures.append({
@@ -277,12 +295,54 @@ def sample(ffmpeg, input_options, stream_index, start, end, fps, cuts, output):
     return sorted(frames, key=lambda frame: frame["time_seconds"]), failures
 
 
+def preview_sheets(ffmpeg, output, frames):
+    """Pair each thumbnail with its decoded time, leaving the evidence JPEGs untouched."""
+    sheets = []
+    for offset in range(0, len(frames), SHEET_SIZE):
+        page = frames[offset:offset + SHEET_SIZE]
+        filters = [
+            "scale=w=480:h=480:force_original_aspect_ratio=decrease:force_divisible_by=2",
+            "pad=iw:ih+36:0:0:color=0x101826",
+        ]
+        for i, frame in enumerate(page):
+            number = int(Path(frame["file"]).stem.split("-")[-1])
+            label = f"#{number:03d}   {frame['time_seconds']:.3f} s"
+            filters.append(
+                f"drawtext=text='{label}':fontcolor=white:fontsize=20:x=10:y=h-28:"
+                f"enable='eq(n,{i})'"
+            )
+        cols = min(3, len(page))
+        filters.append(f"tile={cols}x{math.ceil(len(page) / cols)}:padding=4")
+        command = [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-f", "image2pipe", "-c:v", "mjpeg", "-i", "pipe:0",
+            "-vf", ",".join(filters), "-frames:v", "1", "-c:v", "mjpeg",
+            "-q:v", "3", "-threads", "1", "-f", "image2pipe", "pipe:1",
+        ]
+        images = b"".join((output / frame["file"]).read_bytes() for frame in page)
+        try:
+            result = subprocess.run(command, input=images, capture_output=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            break
+        if result.returncode or not result.stdout.startswith(b"\xff\xd8") or not result.stdout.endswith(b"\xff\xd9"):
+            break
+        name = f"preview-{len(sheets) + 1:02d}.jpg"
+        with (output / name).open("xb") as image:
+            image.write(result.stdout)
+        sheets.append(name)
+    return sheets
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", help="Path to a standalone local video")
     parser.add_argument("--out", required=True, help="New output directory under an existing parent")
     parser.add_argument("--start", type=float, default=0.0, help="Start in media-relative seconds")
     parser.add_argument("--end", type=float, help="Exclusive end in media-relative seconds")
+    parser.add_argument(
+        "--detail", action="store_true",
+        help=f"Target {DETAIL_FPS} frames/s up to {DETAIL_EDGE}px for at most {DETAIL_SECONDS}s",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -296,6 +356,8 @@ def main(argv=None):
         end = report["video_end_seconds"] if args.end is None else args.end
         if not 0 <= start < end <= report["video_end_seconds"]:
             raise SamplingError("Require 0 <= start < end <= the end of the video stream.")
+        if args.detail and end > start + DETAIL_SECONDS:
+            raise SamplingError(f"Use --start and --end to limit --detail to {DETAIL_SECONDS} seconds.")
         output = Path(args.out).expanduser().absolute()
         try:
             output.mkdir(mode=0o700)
@@ -304,21 +366,36 @@ def main(argv=None):
         (output / "frames").mkdir(mode=0o700)
 
         index = report["video_stream_index"]
-        cuts, scene_scan = scene_times(ffmpeg, input_options, index, start, end)
-        frames, failures = sample(ffmpeg, input_options, index, start, end, fps, cuts, output)
+        if args.detail:
+            scene_scan = {"windows": [], "failed_windows": 0, "threshold": None}
+            requests = detail_requests(start, end, fps)
+            edge = DETAIL_EDGE
+        else:
+            cuts, scene_scan = scene_times(ffmpeg, input_options, index, start, end)
+            requests = frame_requests(start, end, fps, cuts)
+            edge = MAX_EDGE
+        frames, failures = sample(ffmpeg, input_options, index, start, end, requests, edge, output)
+        previews = preview_sheets(ffmpeg, output, frames)
         report.update({
+            "mode": "detail" if args.detail else "overview",
+            "max_edge_pixels": edge,
             "range_start_seconds": start,
             "range_end_seconds": end,
             "time_basis": "time_seconds is decoded video PTS relative to the container start, "
                           "as printed by FFmpeg. requested_time_seconds is the seek target.",
             "scene_scan": scene_scan,
             "frames": frames,
+            "previews": previews,
             "failures": failures,
             "limits": [
                 "Sampled frames leave gaps. Scene-change guesses can miss cuts or react to motion.",
                 "has_audio indicates stream presence only. This script does not listen or transcribe.",
             ],
         })
+        if len(previews) * SHEET_SIZE < len(frames):
+            report["limits"].append(
+                "Some preview sheets are unavailable. Check individual frames and their decoded times."
+            )
         timeline = output / "timeline.json"
         with timeline.open("x", encoding="utf-8") as destination:
             json.dump(report, destination, indent=2, allow_nan=False)
